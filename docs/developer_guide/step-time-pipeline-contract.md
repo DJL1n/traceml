@@ -77,22 +77,47 @@ no Work, a CUDA event pair covers the call. No collective is replayed.
 
 Completion publishes these references with the ordinary timing batch.
 An abort or step-ID mismatch discards the communication measurements.
-The sampler unboxes asynchronous Work on its first poll and releases completed
-Work independently of the timing FIFO and other launches. Only the synchronous
-fallback needs to inspect the handle on the launch thread to record the end
-event on the original stream.
+The Python collector unboxes asynchronous Work on its first sampler poll.
+An optional C++ collector can instead keep the boxed dispatch and Work
+inspection in libtorch. Both paths preserve the original dispatch key set
+except for the observer's own key and call the underlying operation once.
 
-The producer requests an early drain after at least 16 new launches since its
-last request, or on overflow. An unfinished launch cannot trigger repeated
-wakeups by itself. A completed Work can retain its output until the next drain.
-The cap of 256 outstanding timings per process limits the number of references.
-Retained bytes depend on the output tensors.
+The producer requests a poll after at least 16 new launches since its last
+request, or on overflow. The sampler releases completed Work independently
+of the timing FIFO and other launches. A poll does not trigger step
+aggregation or network publication. Regular ticks, queue pressure, explicit
+flush and shutdown still drain the queues. A completed Work can retain its
+output until the next poll. The cap of 256 outstanding timings per process
+limits the number of references. Retained bytes depend on the output tensors.
 Overflow makes the step total unavailable and contributes to `untimed_count`.
 The rank publishes one complete communication row per observed step, even
 if its ordinary timing row has already flushed. Both rows use the same source
 timestamp and step-retention boundary. The optional
 [communication stream](../user_guide/live-export.md#collective-communication-work)
 does not enter the clock, residual, diagnosis or final-summary calculations.
+
+#### Optional native collector
+
+In a source checkout, build against the exact PyTorch installation used by
+the training ranks. The build uses setuptools, a C++17 compiler and a CUDA
+toolkit compatible with that PyTorch build. For example, from the repository
+root in an environment with PyTorch and the build tools installed:
+
+```bash
+python -m pip install --no-build-isolation --no-deps ./tools/collective_timing
+torchrun --standalone --nproc-per-node=2 tests/integrations/test_native_collectives.py
+```
+
+Rebuild after changing PyTorch. TraceML never compiles code at training time.
+Only when collective timing is enabled does it try the extension. A missing
+extension, version mismatch or registration failure falls back to Python.
+If c10d timing itself is unavailable, training continues without measurements.
+
+The extension registers boxed c10d observers using the installed schemas.
+Each launch retains its original batch and phase before redispatch. Early
+polls release the GIL while querying a batch of weakly referenced launches.
+Regular sampling also checks for unfinished launches and converts completed
+measurements to Python for the shared aggregation and export path.
 
 #### Collector overhead
 
@@ -105,22 +130,30 @@ steps, then synchronized at the boundaries of the measurement interval.
 Each run reports the slower rank's elapsed time divided by the number of
 measured steps.
 
-Across six DDP pairs of 1,000 measured steps on a shared host, the mean
-was 4.678 ms off and 5.254 ms on (+12.3%). Pairwise differences ranged
-from +7.2% to +21.1%. The CPU backward region accounted for 0.327 ms
-of the 0.576 ms average increase. These are elapsed times, so they include
+With the extension, six DDP pairs of 1,000 measured steps averaged 4.668 ms
+off and 4.925 ms on (+5.49%). Pairwise differences ranged from +1.67% to
++9.42%. CPU backward time increased by 0.105 ms on average. CPU times include
 waiting and contention. Peak PyTorch allocation was 100 MiB in both arms.
 Each enabled run produced all 2,100 rank-step rows including warmup, with
-two backward all-reduces per rank per measured step.
+two backward all-reduces per rank per measured step. The external process
+monitor exited with an error after the final off run reported both rank times.
+The SQLite and JSONL records were complete. Excluding that entire pair gives
+a similar estimate (+5.47%).
 
-One FSDP pair over 400 measured steps took 22.811 ms
-off and 23.436 ms on (+2.7%). Peak PyTorch allocation rose from 80 to 90 MiB.
-Each rank recorded eight all-gathers and four reduce-scatters per step.
-The enabled run produced all 900 rank-step rows including warmup.
+One longer pair on two other idle RTX 3090s measured 4,000 steps per arm.
+It averaged 4.956 ms off and 5.068 ms on (+2.27%). Both ranks recorded
+every step. A second pair was interrupted by competing GPU use and excluded.
+The device pair and measurement window both changed, so this result cannot
+establish a general overhead bound.
 
-These differences include sampling, transport and export for the additional
-records. Measure the effect on the intended workload before enabling it for
-long runs.
+For historical context, a 400-step FSDP pair using the earlier Python
+collector with early publication took 22.811 ms off and 23.436 ms on
+(+2.7%). Each rank recorded eight all-gathers and four reduce-scatters per
+step. The native path has no comparable FSDP overhead measurement yet.
+
+These measurements include sampling, transport and export during the training
+loop. They exclude process startup and the final telemetry drain. Measure the
+effect on the intended workload before enabling collection for long runs.
 
 ### Step memory
 

@@ -52,7 +52,7 @@ class StepTimeSampler(BaseSampler):
         for batch in drain_step_time_batches():
             self._pending.append(batch)
             comm = batch.communication
-            if comm and (comm.launches or comm.dropped):
+            if comm and (comm.count or comm.dropped):
                 timestamp = max(evt.cpu_end for evt in batch.events)
                 self._communication.append((round(timestamp * 1e9), comm))
 
@@ -60,30 +60,29 @@ class StepTimeSampler(BaseSampler):
         """Poll independently of the ordered Step Time FIFO in either direction."""
         pending = []
         for timestamp, batch in self._communication:
-            # Poll even the launches following an unfinished one, so their
-            # Work objects need not keep output tensors alive.
-            if not all([event.try_resolve() for event in batch.launches]):
+            launches = batch.resolve()
+            if launches is None:
                 pending.append((timestamp, batch))
                 continue
             breakdown = defaultdict(lambda: {"count": 0, "work_ms": 0.0})
             total = 0.0
             missing = batch.dropped
-            for event in batch.launches:
-                stats = breakdown[event.operation, event.phase, event.source]
+            for operation, phase, source, ms in launches:
+                stats = breakdown[operation, phase, source]
                 stats["count"] += 1
-                if event.duration_ms is None:
+                if ms is None:
                     missing += 1
                     stats["work_ms"] = None
                 else:
-                    total += event.duration_ms
+                    total += ms
                     if stats["work_ms"] is not None:
-                        stats["work_ms"] += event.duration_ms
+                        stats["work_ms"] += ms
             self._add_record(
                 {
                     "timestamp_unix_ns": timestamp,
                     "step": batch.step,
                     "communication_work_ms": None if missing else total,
-                    "collective_count": len(batch.launches) + batch.dropped,
+                    "collective_count": len(launches) + batch.dropped,
                     "untimed_count": missing,
                     "breakdown": [
                         {

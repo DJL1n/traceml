@@ -302,6 +302,10 @@ TRACEML_COLLECTIVE_TIMING=1 traceml run --nproc-per-node 2 \
   --exporter jsonl --export-streams step_time,step_communication train.py
 ```
 
+For short steps, the [optional native collector](../developer_guide/step-time-pipeline-contract.md#optional-native-collector)
+reduces Python dispatch and polling costs. The same setting and export format
+work without the extension.
+
 Each `step_communication` row reports the rank's `collective_count` and
 `communication_work_ms`, the sum of observed collective durations. Collectives
 can overlap compute and each other. The sum can exceed elapsed step time.

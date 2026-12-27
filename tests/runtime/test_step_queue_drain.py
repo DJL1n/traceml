@@ -158,3 +158,28 @@ def test_a_wake_without_a_reason_keeps_the_interval(monkeypatch, tmp_path):
     runtime._wait_for_next_tick()
 
     assert time.monotonic() - started >= 0.4
+
+
+def test_collective_poll_keeps_publication_on_regular_tick(
+    step_queues, monkeypatch, tmp_path
+):
+    import threading
+
+    runtime, exporter, periodic = _runtime(monkeypatch, tmp_path)
+    polled = threading.Event()
+    runtime.start()
+    try:
+        assert runtime.flush_pending_telemetry(5.0)
+        ticks = periodic.sample_idx
+        now = time.time()
+        evt = TimeEvent("_traceml_internal:step_time", "cpu", now, now)
+        step_events.publish_step_time_batch(StepTimeBatch(1, [evt]))
+        runtime_state.request_step_queue_drain(polled.set)
+        assert polled.wait(5.0)
+        assert periodic.sample_idx == ticks
+        assert not _steps(exporter, "StepTimeTable")
+        assert step_events._STEP_TIME_QUEUE.qsize() == 1
+        assert runtime.flush_pending_telemetry(5.0)
+        assert _steps(exporter, "StepTimeTable") == [1]
+    finally:
+        runtime.stop()

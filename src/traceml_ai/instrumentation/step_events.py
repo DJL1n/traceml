@@ -161,8 +161,8 @@ class StepCapture:
                     communication=communication,
                 )
             )
-            if communication and communication.request_drain_on_publish():
-                request_step_queue_drain()
+            if communication:
+                _request_collective_poll(communication)
         return True
 
     def _abort(self) -> bool:
@@ -178,6 +178,18 @@ class StepCapture:
         self.communication = None
         self.memory_event = None
         return True
+
+
+_launches_since_poll = 0
+
+
+def _request_collective_poll(batch: CollectiveStep) -> None:
+    """Amortize wakeups by counting new launches, never old unfinished work."""
+    global _launches_since_poll
+    _launches_since_poll += batch.count
+    if _launches_since_poll >= 16 or batch.dropped:
+        _launches_since_poll = 0
+        request_step_queue_drain(batch.poll_pending)
 
 
 _STEP_QUEUE_MAXSIZE = 2048

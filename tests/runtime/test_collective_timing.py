@@ -27,7 +27,7 @@ from traceml_ai.utils.timing import timed_region
 def isolated_capture(monkeypatch):
     monkeypatch.delenv("TRACEML_DISABLED", raising=False)
     monkeypatch.setenv("TRACEML_COLLECTIVE_TIMING", "1")
-    monkeypatch.setattr(collectives, "_since_drain_request", 0)
+    monkeypatch.setattr(step_events, "_launches_since_poll", 0)
     monkeypatch.setattr(
         state, "_DEFAULT_TRACE_SESSION_STATE", state.TraceSessionState()
     )
@@ -42,7 +42,9 @@ def isolated_capture(monkeypatch):
 
 @pytest.fixture
 def launch(isolated_capture, monkeypatch):
-    monkeypatch.setattr(collectives, "_install", lambda: True)
+    monkeypatch.setattr(
+        collectives, "_install", lambda: (None, collectives.CollectiveStep)
+    )
     monkeypatch.setattr(
         torch.cuda, "is_current_stream_capturing", lambda: False
     )
@@ -338,3 +340,51 @@ def test_async_unbox_error_is_counted_as_untimed(launch, monkeypatch):
     assert row["collective_count"] == row["untimed_count"] == 1
     assert row["communication_work_ms"] is None
     assert not collectives._pending
+
+
+def test_early_poll_releases_work_without_consuming_the_step(
+    launch, monkeypatch
+):
+    wake = Mock()
+    monkeypatch.setattr(state, "_STEP_QUEUE_DRAIN_WAKE", wake)
+    work = _work(0.5)
+    with _region(), _region("backward_time"):
+        for _ in range(16):
+            launch(work)
+    _complete()
+    work.is_completed.assert_not_called()
+    (poll,) = wake.call_args.args
+    poll()
+    assert not collectives._pending
+    assert step_events._STEP_TIME_QUEUE.qsize() == 1
+    sampler = StepTimeSampler()
+    sampler.sample()
+    (row,) = sampler.db.all_tables()["StepCommunicationTable"]
+    assert row["communication_work_ms"] == 8
+    assert work._get_duration.call_count == 16
+
+
+@pytest.mark.parametrize("failure", ["version", "load", "register"])
+def test_incompatible_native_extension_falls_back(monkeypatch, failure):
+    import sys
+
+    native = Mock()
+    native.torch_version = torch.__version__.split("+")[0]
+    if failure == "version":
+        native.torch_version = "0.0.0"
+    elif failure == "load":
+        native.Library.side_effect = OSError("missing shared library")
+    else:
+        native.Library.return_value.observe.side_effect = RuntimeError("ABI")
+    monkeypatch.setitem(sys.modules, "_traceml_collectives", native)
+    monkeypatch.setattr(collectives.dist, "is_nccl_available", lambda: True)
+    library = Mock()
+    monkeypatch.setattr(torch.library, "Library", Mock(return_value=library))
+    collectives._install.cache_clear()
+    try:
+        assert collectives._install() == (library, collectives.CollectiveStep)
+        assert library.impl.called
+        if failure == "version":
+            native.Library.assert_not_called()
+    finally:
+        collectives._install.cache_clear()

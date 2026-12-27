@@ -65,18 +65,26 @@ class CollectiveStep:
     dropped: int = 0
     phase: str | None = None
 
-    def request_drain_on_publish(self) -> bool:
-        # Old, unfinished Work should not trigger another wake on every
-        # step. Request a drain for each new batch or on overflow.
-        global _since_drain_request
-        _since_drain_request += len(self.launches)
-        if _since_drain_request < 16 and not self.dropped:
-            return False
-        _since_drain_request = 0
-        return True
+    @property
+    def count(self) -> int:
+        return len(self.launches)
+
+    def resolve(self):
+        # Poll all launches, even those following an unfinished Work.
+        if not all([event.try_resolve() for event in self.launches]):
+            return None
+        return [
+            (event.operation, event.phase, event.source, event.duration_ms)
+            for event in self.launches
+        ]
+
+    @staticmethod
+    def poll_pending() -> None:
+        # Snapshot before releasing Work, which removes it from the set.
+        for event in list(_pending):
+            event.try_resolve()
 
 
-_since_drain_request = 0
 # Work can retain output tensors. Bound references across the producer,
 # queue and sampler, including if the runtime isn't running.
 _MAX_PENDING = 256
@@ -114,12 +122,13 @@ def enter_region(name: str) -> str | None:
     batch = capture.communication
     if name == "_traceml_internal:step_time":
         if batch is None:
-            if (
-                os.environ.get("TRACEML_COLLECTIVE_TIMING") != "1"
-                or not _install()
-            ):
+            if os.environ.get("TRACEML_COLLECTIVE_TIMING") != "1":
                 return None
-            batch = capture.communication = CollectiveStep(
+            installed = _install()
+            if installed is None:
+                return None
+            _, batch_type = installed
+            batch = capture.communication = batch_type(
                 get_trace_session_state().step + 1
             )
         previous, batch.phase = batch.phase, "unknown"
@@ -209,6 +218,25 @@ def _observer(op, operation: str):
     return observe
 
 
+def _install_native(available):
+    # The optional extension must be built for the training environment.
+    # Never start a compiler or load a different torch ABI on a training step.
+    import _traceml_collectives as native
+
+    if native.torch_version != torch.__version__.split("+")[0]:
+        return None
+    library = native.Library()
+    for name, (op, operation) in available.items():
+        params = [arg.name for arg in op._schema.arguments]
+        library.observe(
+            name,
+            operation,
+            params.index("process_group"),
+            params.index("async_op") if "async_op" in params else -1,
+        )
+    return library, native.Batch
+
+
 @lru_cache(maxsize=1)
 def _install():
     """Keep the library alive for the process. Never replace an existing kernel."""
@@ -221,7 +249,7 @@ def _install():
             and hasattr(dist.ProcessGroup, "_enable_collectives_timing")
         ):
             return None
-        library = torch.library.Library("c10d", "IMPL", "BackendSelect")
+        available = {}
         for name, operation in _OPERATIONS.items():
             if not hasattr(torch.ops.c10d, name):
                 continue
@@ -230,7 +258,20 @@ def _install():
             ):
                 continue
             op = getattr(torch.ops.c10d, name).default
+            available[name] = op, operation
+
+        try:
+            installed = _install_native(available)
+        except Exception:
+            # Missing or incompatible extension. Its scoped registrations
+            # are removed before the Python implementation is installed.
+            installed = None
+        if installed is not None:
+            return installed
+
+        library = torch.library.Library("c10d", "IMPL", "BackendSelect")
+        for name, (op, operation) in available.items():
             library.impl(name, _observer(op, operation), with_keyset=True)
-        return library
+        return library, CollectiveStep
     except Exception:
         return None
