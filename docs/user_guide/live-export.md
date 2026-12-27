@@ -147,6 +147,7 @@ It takes a comma-separated list of these names:
 | Name | Files | One line per |
 |---|---|---|
 | `step_time` (default) | `step_time.jsonl` | step of each rank, with its phase timings |
+| `step_communication` | `step_communication.jsonl` | rank and step with [collective communication work](#collective-communication-work) enabled and observed |
 | `step_memory` | `step_memory.jsonl` | step and device of each rank, with peak memory |
 | `process` | `process.jsonl` | snapshot of each training process, with its CPU, RAM and GPU memory |
 | `system` | `system.jsonl` and `system_gpu.jsonl` | host snapshot, and each GPU in that snapshot |
@@ -289,3 +290,44 @@ After the run finishes, a file without a closing line means a write failed or th
 ## Field reference
 
 The field-by-field tables for every record are in [Export Records](../developer_guide/export-records.md).
+
+## Collective communication work
+
+Set `TRACEML_COLLECTIVE_TIMING=1` before the first traced step on each worker.
+For example, run a training script that uses `with traceml.trace_step(model)`
+on two GPUs and export both streams.
+
+```bash
+TRACEML_COLLECTIVE_TIMING=1 traceml run --nproc-per-node 2 \
+  --exporter jsonl --export-streams step_time,step_communication train.py
+```
+
+Each `step_communication` row reports the rank's `collective_count` and
+`communication_work_ms`, the sum of observed collective durations. Collectives
+can overlap compute and each other. The sum can exceed elapsed step time.
+Do not subtract it from backward or use it to calculate idle time.
+
+Join on `(global_rank, step)` even when a communication row arrives later.
+With local history enabled, the same measurements are available without an
+exporter in the run's `aggregator/telemetry` SQLite database.
+
+```sql
+SELECT global_rank, step, collective_count, communication_work_ms,
+       untimed_count, breakdown_json
+FROM step_communication_samples ORDER BY step, global_rank;
+```
+
+The JSONL `breakdown` groups calls by operation, launch phase and timing
+source. `nccl` uses the completed Work's event pair. `current_stream` uses
+CUDA events around a synchronous c10d call that returns no Work on newer
+PyTorch versions. That interval may include launch gaps and stream waits.
+Neither source measures exposed communication overhead.
+
+Collection is off by default. Enabling it installs process-wide c10d observers
+and enables NCCL timing on participating process groups for their lifetime.
+Use separate processes for on/off comparisons. Only supported eager c10d
+collectives inside recorded steps are observed, including calls from DDP,
+FSDP, DTensor and explicit distributed code. CUDA graph replay, direct NCCL
+calls and backends without the required hooks can be invisible. An absent row
+means no observation. A null total and positive `untimed_count` indicate
+incomplete timing. Pending Work can retain output tensors until sampled.

@@ -52,10 +52,15 @@ _HISTORY_TABLES = (
     "system_gpu_samples",
     "process_samples",
     "step_time_samples",
+    "step_communication_samples",
     "step_memory_samples",
     "stdout_stderr_samples",
 )
-_STEP_HISTORY_TABLES = ("step_time_samples", "step_memory_samples")
+_STEP_HISTORY_TABLES = (
+    "step_time_samples",
+    "step_memory_samples",
+    "step_communication_samples",
+)
 _TIME_HISTORY_TABLES = tuple(
     table for table in _HISTORY_TABLES if table not in _STEP_HISTORY_TABLES
 )
@@ -64,6 +69,7 @@ _HISTORY_ROW_POSITIONS = {
     "system_gpu_samples": (7, None),
     "process_samples": (8, None),
     "step_time_samples": (8, 10),
+    "step_communication_samples": (2, 3),
     "step_memory_samples": (8, 11),
     "stdout_stderr_samples": (2, None),
 }

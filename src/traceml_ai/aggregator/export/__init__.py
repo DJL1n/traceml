@@ -19,6 +19,7 @@ from traceml_ai.aggregator.export.records import (
     RecordBatch,
     RuntimeEnvironmentRecord,
     StdoutStderrRecord,
+    StepCommunicationRecord,
     StepMemoryRecord,
     StepTimeRecord,
     SystemGpuRecord,
@@ -56,11 +57,19 @@ def parse_exporter_factory(value: str) -> Optional[Tuple[str, str]]:
 
 # Names the ``export_streams`` setting accepts. ``system`` selects the host
 # record and its GPU records; ``all`` selects every record stream.
-EXPORT_STREAM_NAMES = ("step_time", "step_memory", "process", "system", "all")
+EXPORT_STREAM_NAMES = (
+    "step_time",
+    "step_communication",
+    "step_memory",
+    "process",
+    "system",
+    "all",
+)
 DEFAULT_EXPORT_STREAMS = "step_time"
 
 _STREAMS_BY_NAME = {
     "step_time": ("step_time",),
+    "step_communication": ("step_communication",),
     "step_memory": ("step_memory",),
     "process": ("process",),
     "system": ("system", "system_gpu"),
@@ -117,6 +126,7 @@ __all__ = [
     "StdoutStderrRecord",
     "StepMemoryRecord",
     "StepTimeRecord",
+    "StepCommunicationRecord",
     "SystemGpuRecord",
     "SystemRecord",
     "parse_export_streams",

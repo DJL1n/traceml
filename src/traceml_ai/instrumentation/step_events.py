@@ -17,7 +17,7 @@ import sys
 from dataclasses import dataclass, field
 from enum import Enum
 from queue import Empty, Full, Queue
-from typing import Optional, TypeVar
+from typing import TYPE_CHECKING, Optional, TypeVar
 
 import torch
 
@@ -26,6 +26,9 @@ from traceml_ai.runtime.state import (
     should_record_trace_events,
 )
 from traceml_ai.utils.cuda_event_pool import return_cuda_event
+
+if TYPE_CHECKING:
+    from traceml_ai.instrumentation.collectives import CollectiveStep
 
 
 class TimeScope(str, Enum):
@@ -84,6 +87,7 @@ class StepTimeBatch:
 
     step: int
     events: list[TimeEvent] = field(default_factory=list)
+    communication: CollectiveStep | None = None
 
 
 @dataclass
@@ -116,6 +120,7 @@ class StepCapture:
 
     timing_events: list[TimeEvent] = field(default_factory=list)
     memory_event: Optional[StepMemoryEvent] = None
+    communication: CollectiveStep | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def record_timing(self, event: TimeEvent) -> None:
@@ -134,6 +139,7 @@ class StepCapture:
             return False
         self._closed = True
 
+        communication, self.communication = self.communication, None
         memory_event = self.memory_event
         timing_events = self.timing_events
         self.memory_event = None
@@ -146,9 +152,17 @@ class StepCapture:
         if timing_events:
             for event in timing_events:
                 event.step = step
+            if communication and communication.step != step:
+                communication = None
             publish_step_time_batch(
-                StepTimeBatch(step=step, events=timing_events)
+                StepTimeBatch(
+                    step=step,
+                    events=timing_events,
+                    communication=communication,
+                )
             )
+            if communication and communication.needs_drain():
+                request_step_queue_drain()
         return True
 
     def _abort(self) -> bool:
@@ -161,6 +175,7 @@ class StepCapture:
         # these references lets PyTorch retire them safely after an uncommon
         # failed step without synchronizing training.
         self.timing_events = []
+        self.communication = None
         self.memory_event = None
         return True
 

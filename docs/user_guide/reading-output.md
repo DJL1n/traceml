@@ -328,6 +328,9 @@ Residual = Traced Step Time − H2D − Forward − Backward − Optimizer
   `traceml.trace_step(...)`; it is a subtotal, not an end-to-end replacement
   for Step Time.
 - **Input Wait** is selected-clock time spent waiting for the next batch.
+- [**Collective communication work**](live-export.md#collective-communication-work)
+  sums the durations of observed collectives. It can overlap other phases,
+  so it stays separate from Step Time and Residual.
 - **DataLoader Fetch (CPU)** is supplemental CPU evidence. When GPU is
   selected it can differ from Input Wait; it is never added into Step Time or
   counted twice.

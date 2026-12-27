@@ -24,6 +24,7 @@ from traceml_ai.aggregator.export.records import (
     ProcessRecord,
     RuntimeEnvironmentRecord,
     StdoutStderrRecord,
+    StepCommunicationRecord,
     StepMemoryRecord,
     StepTimeRecord,
     SystemGpuRecord,
@@ -157,6 +158,29 @@ CASES = [
         1,
     ),
     (
+        StepCommunicationRecord,
+        step_time,
+        "StepTimeSampler",
+        "StepCommunicationTable",
+        {
+            "timestamp_unix_ns": TS,
+            "step": 7,
+            "collective_count": 2,
+            "untimed_count": 0,
+            "communication_work_ms": 4.0,
+            "breakdown": [
+                {
+                    "operation": "all_reduce",
+                    "phase": "backward",
+                    "count": 2,
+                    "work_ms": 4.0,
+                    "source": "nccl",
+                }
+            ],
+        },
+        1,
+    ),
+    (
         StdoutStderrRecord,
         stdout_stderr,
         "Stdout/Stderr",
@@ -178,6 +202,18 @@ IDENTITY_KEYS = (
     "hostname",
 )
 V1_KEYS = {
+    "step_communication": (
+        "stream",
+        "schema_version",
+        "observed_timestamp_unix_ns",
+        "global_rank",
+        "timestamp_unix_ns",
+        "step",
+        "communication_work_ms",
+        "collective_count",
+        "untimed_count",
+        "breakdown",
+    ),
     "step_time": (
         "stream",
         "schema_version",
@@ -317,6 +353,9 @@ def test_record_equals_writer_row(case):
     for record, built in zip(got, rows):
         assert len(cls.COLUMNS) == len(built)
         expected = dict(zip(cls.COLUMNS, built))
+        if cls is StepCommunicationRecord:
+            expected["breakdown"] = json.loads(built[-1])
+            assert record.breakdown == row["breakdown"]
         if cls is StepTimeRecord:
             expected["events"] = json.loads(built[-1])
             assert record.events == EVENTS
@@ -684,7 +723,8 @@ def test_columns_match_ddl(cls):
     fields = tuple(f.name for f in dataclasses.fields(cls))
     assert cls.COLUMNS == fields
     columns = [
-        "events_json" if name == "events" else name for name in cls.COLUMNS
+        f"{name}_json" if name in {"events", "breakdown"} else name
+        for name in cls.COLUMNS
     ]
     assert columns == _ddl_columns(cls)
 

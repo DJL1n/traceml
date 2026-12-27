@@ -13,6 +13,7 @@ from queue import Full, Queue
 
 import torch
 
+from traceml_ai.instrumentation import collectives
 from traceml_ai.instrumentation.step_events import (
     TimeEvent,
     TimeScope,
@@ -109,10 +110,12 @@ def timed_region(
         start_evt = end_evt = None
         device = "cpu"
 
+    previous = collectives.enter_region(name)
     try:
         # User code ALWAYS runs
         yield
     finally:
+        collectives.restore_region(previous)
         try:
             cpu_end = time.time()
 

@@ -66,6 +66,58 @@ CUDA batch holds back later batches. Both readers continue after recording
 stops so already-published measurements can drain. No GPU synchronization is
 added.
 
+### Opt-in collective communication
+
+With `TRACEML_COLLECTIVE_TIMING=1`, each traced step owns a collection of
+c10d launches. Autograd workers share the process-wide capture. The observer
+takes the upcoming step ID and phase before dispatch and keeps the exact
+returned Work, avoiding any dependence on completion order or group sequence
+numbers. Where a synchronous NCCL call runs on the current stream and returns
+no Work, a CUDA event pair covers the call. No collective is replayed.
+
+Completion publishes these references with the ordinary timing batch.
+An abort or step-ID mismatch discards the communication measurements.
+The sampler polls them independently of the timing FIFO and releases completed
+Work even when another launch is unresolved. It requests an early drain at
+16 pending launches and bounds outstanding timings at 256 per process.
+Overflow makes the step total unavailable and contributes to `untimed_count`.
+The rank publishes one complete communication row per observed step, even
+if its ordinary timing row has already flushed. Both rows use the same source
+timestamp and step-retention boundary. The optional
+[communication stream](../user_guide/live-export.md#collective-communication-work)
+does not enter the clock, residual, diagnosis or final-summary calculations.
+
+#### Collector overhead
+
+A two-rank NCCL check used two RTX 3090 GPUs, PyTorch 2.6.0+cu124 and
+four 1024-wide Linear/GELU blocks with 1024 FP32 inputs per rank and SGD.
+DDP used 5 MiB buckets. FSDP wrapped each block and the root separately.
+Both arms ran TraceML with SQLite and the same two JSONL streams. Only
+`TRACEML_COLLECTIVE_TIMING` differed. Each fresh process warmed up for 30
+steps, then timed 200 steps with GPU synchronization at the measurement
+boundaries. The slower rank's elapsed time divided by 200 gives one run's
+wall time per step.
+
+| Workload | Off, ms/step | On, ms/step | Change in means | Observed calls per rank and step |
+|---|---|---|---|---|
+| DDP | 6.424, 6.531, 5.632 | 6.001, 6.101, 7.064 | +3.1% | 2 all-reduces |
+| FSDP | 24.739, 24.788, 24.583 | 24.515, 24.246, 23.138 | −3.0% | 8 all-gathers, 4 reduce-scatters |
+
+The second pair ran in reverse order. DDP pairwise differences ranged from
+−6.6% to +25.4%. These short runs on a shared host cannot establish a
+speedup or a general overhead bound. Peak PyTorch allocation stayed at
+100 MiB for DDP and rose from 80 to 88–92 MiB for FSDP. Each enabled run
+produced all 460 rank-step rows including warmup with no missing durations.
+
+A longer check ran the enabled arm first with 50 warmup steps. DDP took
+4.727 ms off and 5.336 ms on over 1,000 steps (+12.9%). FSDP took 22.868 ms
+off and 24.085 ms on over 400 steps (+5.3%). Both ranks recorded every step.
+These differences include sampling, transport and export for the additional
+records. Measure the effect on the intended workload before enabling it for
+long runs.
+
+### Step memory
+
 Memory uses `publish_step_memory_event()` and `drain_step_memory_events()`.
 Its peak values describe the process's PyTorch allocator on a tracked device;
 the model selects that device but is not the owner of the measured memory.

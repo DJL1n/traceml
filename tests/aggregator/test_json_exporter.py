@@ -60,6 +60,7 @@ def test_one_file_per_stream(tmp_path) -> None:
         "process.jsonl",
         "runtime_environment.jsonl",
         "stdout_stderr.jsonl",
+        "step_communication.jsonl",
         "step_memory.jsonl",
         "step_time.jsonl",
         "system.jsonl",

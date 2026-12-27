@@ -51,9 +51,9 @@ def _add_exporter_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Record streams to export, comma separated: step_time "
-            "(default), step_memory, process, system (host and GPU "
-            "records) or all (every stream, including runtime_environment "
-            "and stdout_stderr)."
+            "(default), step_communication, step_memory, process, system "
+            "(host and GPU records) or all (every stream, including "
+            "runtime_environment and stdout_stderr)."
         ),
     )
     parser.add_argument(

@@ -14,6 +14,7 @@ The record uses the same projection code as the SQLite row, so their projected f
 | Record | `STREAM` | SQLite table |
 |---|---|---|
 | `StepTimeRecord` | `step_time` | `step_time_samples` |
+| `StepCommunicationRecord` | `step_communication` | `step_communication_samples` |
 | `StepMemoryRecord` | `step_memory` | `step_memory_samples` |
 | `SystemRecord` | `system` | `system_samples` |
 | `SystemGpuRecord` | `system_gpu` | `system_gpu_samples` |
@@ -27,8 +28,8 @@ The JSON Lines exporter writes `to_dict()` for every stream except `step_time`, 
 The JSON Lines exporter omits `hostname` unless `exporter_hostname` is on.
 When enabled, records that have a `hostname` field keep it, with `null` when the rank sent no hostname.
 An unavailable value remains `None`; a measured zero remains `0`.
-`StepTimeRecord` is the one record that differs from its row, in one field.
-It carries the decoded `events` map in place of the `events_json` text.
+`StepTimeRecord` decodes `events_json` into the `events` map.
+`StepCommunicationRecord` decodes `breakdown_json` into the `breakdown` list.
 
 `records_from_payload(payload, *, observed_timestamp_unix_ns=None, streams=None)` takes one admitted telemetry payload, a dict or a list of dicts.
 It returns a `RecordBatch` of `records` and `skipped`.
@@ -80,7 +81,7 @@ The two stamps are taken separately, so they are not guaranteed to be equal.
 
 Records preserve payload order and are not sorted by this mapper.
 Within one envelope, records follow the writer's table order, so a system snapshot gives its `SystemRecord` before its `SystemGpuRecord` entries.
-The StepTime sampler emits steps in order within one rank.
+Within one rank Step Time rows stay in order. Communication work can arrive later and out of order.
 Records from different ranks interleave.
 Each stream has its own key, listed under [Stream selection](#stream-selection).
 Duplicate rows are passed through, not removed, so a consumer that needs one row per key deduplicates on that key.
@@ -96,12 +97,13 @@ The default is `step_time`.
 | Name | Records |
 |---|---|
 | `step_time` | `StepTimeRecord` |
+| `step_communication` | `StepCommunicationRecord` |
 | `step_memory` | `StepMemoryRecord` |
 | `process` | `ProcessRecord` |
 | `system` | `SystemRecord` and `SystemGpuRecord` |
 | `all` | every record, including `RuntimeEnvironmentRecord` and `StdoutStderrRecord` |
 
-The setting accepts only these five names, comma separated.
+The setting accepts only these six names, comma separated.
 `RuntimeEnvironmentRecord` and `StdoutStderrRecord` are reachable only through `all`.
 An unknown name, or a value that names no stream, raises `ValueError` when the aggregator starts with an exporter set.
 The message lists the supported names.
@@ -112,6 +114,7 @@ The fields vary by stream, and so does the key that identifies one row.
 | `STREAM` | One record per | Key |
 |---|---|---|
 | `step_time` | step of a rank | `(global_rank, step)` |
+| `step_communication` | step with observed collectives | `(global_rank, step)` |
 | `step_memory` | step and device of a rank | `(global_rank, device, step)` |
 | `system` | host snapshot of a node's local rank 0 | `(global_rank, seq)` |
 | `system_gpu` | GPU in that host snapshot | `(global_rank, seq, gpu_idx)` |
@@ -167,6 +170,19 @@ When the record holds several devices for one event, only the first is exported.
 The stored `events_json` is serialised with sorted keys, so the first device is the first in label order.
 
 Version 1 lines wrote `events[name][device]` as in the internal shape above, with `_traceml_internal:` names and `duration_ms`.
+
+### StepCommunicationRecord
+
+| Field | Type | Unit | Meaning |
+|---|---|---|---|
+| `observed_timestamp_unix_ns` | int | ns | Aggregator receipt time |
+| `global_rank` | int | | Launch rank |
+| `timestamp_unix_ns` | int | ns | Same source time as the owning Step Time row |
+| `step` | int | | Step at launch |
+| `communication_work_ms` | float or null | ms | Summed collective durations, null if any timing is unavailable |
+| `collective_count` | int | | Number of observed calls |
+| `untimed_count` | int | | Calls with unavailable or dropped timings |
+| `breakdown` | list | | Count and work in ms grouped by operation, phase and timing source |
 
 ### StepMemoryRecord
 

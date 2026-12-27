@@ -6,6 +6,7 @@ from torch.optim.optimizer import (
     register_optimizer_step_pre_hook,
 )
 
+from traceml_ai.instrumentation import collectives
 from traceml_ai.instrumentation.step_events import TimeEvent, TimeScope
 from traceml_ai.utils.cuda_event_pool import get_cuda_event
 from traceml_ai.utils.timing import record_event
@@ -50,6 +51,7 @@ def install_optimizer_time_hooks() -> None:
             gpu_start,
             gpu_end,
             device,
+            collectives.enter_region("_traceml_internal:optimizer_step"),
         )
 
     def post_hook(optimizer, args, kwargs):
@@ -57,7 +59,8 @@ def install_optimizer_time_hooks() -> None:
         if rec is None:
             return
 
-        cpu_start, gpu_start, gpu_end, device = rec
+        cpu_start, gpu_start, gpu_end, device, previous = rec
+        collectives.restore_region(previous)
         cpu_end = time.time()
 
         try:

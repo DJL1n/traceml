@@ -12,9 +12,8 @@ in DDL order, minus the autoincrement ``id``. Records are built by the same
 projection writers' ``build_rows`` that SQLite uses, so the export path and
 SQLite cannot disagree about a value. Missing values stay ``None``.
 
-Step time is the one exception to "row with names": it carries the decoded
-``events`` map in place of the ``events_json`` text. The other records are
-plain rows.
+Step time and communication decode the JSON columns into the ``events``
+map and the ``breakdown`` list respectively. The other records are plain rows.
 
 The field contract is documented in
 ``docs/developer_guide/export-records.md``.
@@ -251,8 +250,27 @@ class StdoutStderrRecord(Record):
     line: str
 
 
+@_record("step_communication", "step_communication_samples")
+class StepCommunicationRecord(Record):
+    """Summed collective work, which can overlap the step's other timings."""
+
+    observed_timestamp_unix_ns: int
+    global_rank: int
+    timestamp_unix_ns: int
+    step: int
+    communication_work_ms: Optional[float]
+    collective_count: int
+    untimed_count: int
+    breakdown: List[Dict[str, Any]]
+
+    @classmethod
+    def _decode(cls, row: tuple) -> tuple:
+        return (*row[:-1], json.loads(row[-1]))
+
+
 RECORD_TYPES = (
     StepTimeRecord,
+    StepCommunicationRecord,
     StepMemoryRecord,
     SystemRecord,
     SystemGpuRecord,
@@ -280,7 +298,7 @@ _WRITER_STREAMS = {
     runtime_environment_writer: ("runtime_environment",),
     system_writer: ("system", "system_gpu"),
     process_writer: ("process",),
-    step_time_writer: ("step_time",),
+    step_time_writer: ("step_time", "step_communication"),
     step_memory_writer: ("step_memory",),
     stdout_stderr_writer: ("stdout_stderr",),
 }

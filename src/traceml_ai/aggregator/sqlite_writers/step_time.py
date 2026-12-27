@@ -14,10 +14,12 @@ Design
 ------
 - Keeps sampler-specific SQL logic out of the core SQLite writer
 - Accepts canonical telemetry envelopes from the main writer
-- Produces one query-friendly table:
+- Produces two tables:
     1) step_time_samples
        One row per (global rank, step) with stable metadata columns plus a
        restricted dynamic payload column (`events_json`)
+    2) step_communication_samples
+       Optional NCCL work, independent of Step Time arrival order.
 
 Why a restricted payload column?
 --------------------------------
@@ -153,6 +155,20 @@ def init_schema(conn: sqlite3.Connection) -> None:
             seq                INTEGER,
             step               INTEGER,
             events_json        TEXT NOT NULL
+        );
+        """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS step_communication_samples (
+            id                         INTEGER PRIMARY KEY AUTOINCREMENT,
+            observed_timestamp_unix_ns INTEGER NOT NULL,
+            global_rank                INTEGER NOT NULL,
+            timestamp_unix_ns          INTEGER NOT NULL,
+            step                       INTEGER NOT NULL,
+            communication_work_ms      REAL,
+            collective_count           INTEGER NOT NULL,
+            untimed_count              INTEGER NOT NULL,
+            breakdown_json             TEXT NOT NULL,
+            UNIQUE (step, global_rank)
         );
         """)
     _ensure_column(
@@ -328,7 +344,7 @@ def build_rows(
     if not isinstance(tables, dict):
         return out
 
-    for rows in tables.values():
+    for table, rows in tables.items():
         if not isinstance(rows, list):
             continue
 
@@ -344,6 +360,32 @@ def build_rows(
             ):
                 timestamp_unix_ns = None
             step_raw = row.get("step")
+            if table == "StepCommunicationTable":
+                count = row.get("collective_count")
+                untimed = row.get("untimed_count")
+                work = row.get("communication_work_ms")
+                if (
+                    identity.global_rank is not None
+                    and timestamp_unix_ns is not None
+                    and type(step_raw) is int
+                    and type(count) is int
+                    and type(untimed) is int
+                    and 0 <= untimed <= count
+                    and (untimed or isinstance(work, (int, float)))
+                ):
+                    out.setdefault("step_communication_samples", []).append(
+                        (
+                            observed_timestamp_unix_ns,
+                            identity.global_rank,
+                            timestamp_unix_ns,
+                            step_raw,
+                            None if untimed else work,
+                            count,
+                            untimed,
+                            json.dumps(row.get("breakdown", [])),
+                        )
+                    )
+                continue
             events_raw = row.get("events")
 
             seq = int(seq_raw) if isinstance(seq_raw, int) else None
@@ -389,6 +431,18 @@ def insert_rows(
     rows_by_table:
         Output from `build_rows()`.
     """
+    communication = rows_by_table.get("step_communication_samples", [])
+    if communication:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO step_communication_samples(
+                observed_timestamp_unix_ns, global_rank, timestamp_unix_ns,
+                step, communication_work_ms, collective_count, untimed_count,
+                breakdown_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            communication,
+        )
     rows = rows_by_table.get("step_time_samples", [])
     if rows:
         conn.executemany(
