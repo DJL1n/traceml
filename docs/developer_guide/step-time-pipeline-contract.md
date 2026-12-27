@@ -130,26 +130,37 @@ steps, then synchronized at the boundaries of the measurement interval.
 Each run reports the slower rank's elapsed time divided by the number of
 measured steps.
 
-With the extension, six DDP pairs of 1,000 measured steps averaged 4.668 ms
-off and 4.925 ms on (+5.49%). Pairwise differences ranged from +1.67% to
-+9.42%. CPU backward time increased by 0.105 ms on average. CPU times include
-waiting and contention. Peak PyTorch allocation was 100 MiB in both arms.
-Each enabled run produced all 2,100 rank-step rows including warmup, with
-two backward all-reduces per rank per measured step. The external process
-monitor exited with an error after the final off run reported both rank times.
-The SQLite and JSONL records were complete. Excluding that entire pair gives
-a similar estimate (+5.47%).
+Within each workload we alternated the order, starting with collection
+enabled in the first pair. Native runs used the optional C++ extension.
+Python runs omitted it. Overhead is the percentage change in mean step
+time, computed before rounding.
 
-One longer pair on two other idle RTX 3090s measured 4,000 steps per arm.
-It averaged 4.956 ms off and 5.068 ms on (+2.27%). Both ranks recorded
-every step. A second pair was interrupted by competing GPU use and excluded.
-The device pair and measurement window both changed, so this result cannot
-establish a general overhead bound.
+| Workload and collector | Measured steps per run | Pairs | Off (ms) | On (ms) | Overhead | Pair range |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DDP native | 4,000 | 4 | 4.930 | 5.058 | +2.59% | -3.49% to +5.36% |
+| FSDP native | 400 | 2 | 22.859 | 22.893 | +0.15% | -0.61% to +0.89% |
+| DDP Python | 1,000 | 2 | 5.668 | 5.237 | -7.60% | -18.27% to +7.26% |
 
-For historical context, a 400-step FSDP pair using the earlier Python
-collector with early publication took 22.811 ms off and 23.436 ms on
-(+2.7%). Each rank recorded eight all-gathers and four reduce-scatters per
-step. The native path has no comparable FSDP overhead measurement yet.
+For native DDP the median paired change was +4.31%. In the third pair the
+disabled run was slower than the enabled run. Omitting that pair gives
++4.70% across the remaining three pairs. One pair exceeded 5%. Mean CPU
+backward time increased by 0.095 ms per step, including any waits.
+
+With Python, the two disabled runs took 4.736 and 6.600 ms per step.
+That variation makes the apparent speedup inconclusive. The different
+measurement windows also prevent a direct comparison of dispatch costs.
+
+Each measured DDP step had two backward all-reduces per rank. Each FSDP
+step had four forward and four backward all-gathers and four backward
+reduce-scatters per rank. All enabled runs recorded every rank and step
+including warmup. Peak PyTorch allocation was 100.3 MiB for DDP in both
+arms. FSDP peaked at 80.3 MiB off and 92.3 MiB on.
+
+An earlier six-pair native DDP run on the same GPUs used 1,000 measured
+steps per arm. Mean step time rose from 4.668 to 4.925 ms (+5.49%).
+The external process monitor failed after the last disabled run reported
+both rank times. SQLite and JSONL were complete. Excluding the final pair
+gives +5.47%.
 
 These measurements include sampling, transport and export during the training
 loop. They exclude process startup and the final telemetry drain. Measure the
