@@ -189,6 +189,22 @@ def test_abort_and_partial_timing(launch, monkeypatch):
     assert row["untimed_count"] == 2
 
 
+@pytest.mark.parametrize("invalid", [-1.0, float("nan"), float("inf")])
+def test_invalid_duration_keeps_count_but_invalidates_total(launch, invalid):
+    with _region():
+        launch(_work(invalid))
+        launch(_work(1.0))
+    _complete()
+    sampler = StepTimeSampler()
+    sampler.sample()
+    (row,) = sampler.db.all_tables()["StepCommunicationTable"]
+    assert row["collective_count"] == 2
+    assert row["untimed_count"] == 1
+    assert row["communication_work_ms"] is None
+    (part,) = row["breakdown"]
+    assert part["count"] == 2 and part["work_ms"] is None
+
+
 def test_unavailable_timing_and_out_of_step_calls_pass_through(launch):
     work = _work(1.5)
     launch(work)

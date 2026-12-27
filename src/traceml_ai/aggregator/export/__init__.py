@@ -57,14 +57,6 @@ def parse_exporter_factory(value: str) -> Optional[Tuple[str, str]]:
 
 # Names the ``export_streams`` setting accepts. ``system`` selects the host
 # record and its GPU records; ``all`` selects every record stream.
-EXPORT_STREAM_NAMES = (
-    "step_time",
-    "step_communication",
-    "step_memory",
-    "process",
-    "system",
-    "all",
-)
 DEFAULT_EXPORT_STREAMS = "step_time"
 
 _STREAMS_BY_NAME = {
@@ -75,6 +67,7 @@ _STREAMS_BY_NAME = {
     "system": ("system", "system_gpu"),
     "all": tuple(cls.STREAM for cls in RECORD_TYPES),
 }
+EXPORT_STREAM_NAMES = tuple(_STREAMS_BY_NAME)
 
 
 def parse_export_streams(value: object) -> Tuple[str, ...]:

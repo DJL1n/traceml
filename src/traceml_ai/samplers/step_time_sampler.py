@@ -10,6 +10,7 @@ each batch, and persists one record per flushed batch.
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict, deque
 from typing import Any, Deque, Dict, Tuple
 
@@ -70,7 +71,7 @@ class StepTimeSampler(BaseSampler):
             for operation, phase, source, ms in launches:
                 stats = breakdown[operation, phase, source]
                 stats["count"] += 1
-                if ms is None:
+                if ms is None or not 0 <= ms < math.inf:
                     missing += 1
                     stats["work_ms"] = None
                 else:

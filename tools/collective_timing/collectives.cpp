@@ -1,6 +1,7 @@
 // Copyright 2026 OptAI UG (haftungsbeschraenkt)
 // SPDX-License-Identifier: Apache-2.0
 
+#include <ATen/core/stack.h>
 #include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <pybind11/pybind11.h>
@@ -10,7 +11,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -26,8 +26,7 @@ using Group = c10d::ProcessGroup;
 using Result =
     std::tuple<std::string, std::string, std::string, std::optional<float>>;
 
-std::atomic<int> pending{0};
-constexpr int maxPending = 256;
+std::atomic<size_t> pending{0};
 
 struct StreamEvents {
   at::cuda::CUDAEvent start{cudaEventDefault}, end{cudaEventDefault};
@@ -51,11 +50,12 @@ struct Launch {
   bool poll() {
     if (resolved) return true;
     try {
-      if (work || events) {
-        if (work ? !work->isCompleted() : !events->end.query()) return false;
-        float ms = work ? work->getDuration()
-                        : events->start.elapsed_time(events->end);
-        if (std::isfinite(ms) && ms >= 0) std::get<3>(result) = ms;
+      if (work) {
+        if (!work->isCompleted()) return false;
+        std::get<3>(result) = work->getDuration();
+      } else if (events) {
+        if (!events->end.query()) return false;
+        std::get<3>(result) = events->start.elapsed_time(events->end);
       }
     } catch (const std::exception&) {
       // Timing is optional. Leave the duration missing on error.
@@ -83,15 +83,13 @@ void pollPending() {
     std::lock_guard<std::mutex> lock(captureMutex);
     local.swap(waiting);
   }
-  local.erase(std::remove_if(local.begin(), local.end(),
-                             [](const auto& ref) {
-                               auto launch = ref.lock();
-                               return !launch || launch->poll();
-                             }),
-              local.end());
-  if (!local.empty()) {
+  auto end = std::remove_if(local.begin(), local.end(), [](const auto& ref) {
+    auto launch = ref.lock();
+    return !launch || launch->poll();
+  });
+  if (end != local.begin()) {
     std::lock_guard<std::mutex> lock(captureMutex);
-    waiting.insert(waiting.end(), local.begin(), local.end());
+    waiting.insert(waiting.end(), local.begin(), end);
   }
 }
 
@@ -105,10 +103,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
   void setPhase(std::optional<std::string> next) {
     std::lock_guard<std::mutex> lock(captureMutex);
     phase = std::move(next);
-    if (phase)
-      current = shared_from_this();
-    else
-      current.reset();
+    current = phase ? weak_from_this() : std::weak_ptr<Batch>{};
   }
 
   // A regular tick or final flush may arrive before the next early poll.
@@ -128,38 +123,51 @@ struct Batch : std::enable_shared_from_this<Batch> {
 struct Observer final : c10::OperatorKernel {
   std::string operation;
   int groupIndex, asyncIndex;
-  Observer(std::string op, int group, int async)
-      : operation(std::move(op)), groupIndex(group), asyncIndex(async) {}
+  size_t maxPending;
+  Observer(std::string op, int group, int async, size_t limit)
+      : operation(std::move(op)),
+        groupIndex(group),
+        asyncIndex(async),
+        maxPending(limit) {}
+
+  // Called with captureMutex held. The boxed stack may contain values
+  // below the arguments, so index relative to the schema's argument tail.
+  std::shared_ptr<Launch> prepare(Batch& batch,
+                                  c10::ArrayRef<c10::IValue> args) const {
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+        c10::cuda::CaptureStatus::None)
+      return nullptr;
+    if (pending >= maxPending) {
+      ++batch.dropped;
+      return nullptr;
+    }
+    auto group = args.at(groupIndex).toCustomClass<Group>();
+    if (lastGroup.lock() != group) {
+      group->enableCollectivesTiming();
+      lastGroup = group;
+    }
+    auto launch = std::make_shared<Launch>(operation, *batch.phase);
+    if (asyncIndex >= 0 && !args.at(asyncIndex).toBool()) {
+      launch->events = std::make_unique<StreamEvents>();
+      launch->events->start.record();
+    }
+    return launch;
+  }
 
   void operator()(const c10::OperatorHandle& op, c10::DispatchKeySet keys,
                   c10::Stack* stack) {
     std::shared_ptr<Batch> batch;
     std::shared_ptr<Launch> launch;
     if (keys.has(c10::DispatchKey::CUDA)) {
+      std::lock_guard<std::mutex> lock(captureMutex);
+      batch = current.lock();
       try {
-        std::lock_guard<std::mutex> lock(captureMutex);
-        batch = current.lock();
-        if (batch && c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
-                         c10::cuda::CaptureStatus::None) {
-          if (pending >= maxPending) {
-            ++batch->dropped;
-          } else {
-            // A boxed stack can also contain values below the arguments.
-            const auto offset = stack->size() - op.schema().arguments().size();
-            auto group = stack->at(offset + groupIndex).toCustomClass<Group>();
-            if (lastGroup.lock() != group) {
-              group->enableCollectivesTiming();
-              lastGroup = group;
-            }
-            launch = std::make_shared<Launch>(operation, *batch->phase);
-            if (asyncIndex >= 0 && !stack->at(offset + asyncIndex).toBool()) {
-              launch->events = std::make_unique<StreamEvents>();
-              launch->events->start.record();
-            }
-          }
+        if (batch) {
+          auto args = torch::jit::last(stack, op.schema().arguments().size());
+          launch = prepare(*batch, args);
         }
       } catch (const std::exception&) {
-        launch.reset();
+        // Timing is unavailable. Always redispatch the original operation.
       }
     }
 
@@ -187,10 +195,11 @@ struct Library {
                      c10::DispatchKey::BackendSelect, __FILE__, __LINE__};
 
   void observe(const std::string& name, const std::string& operation,
-               int groupIndex, int asyncIndex) {
-    lib.impl(name.c_str(), torch::CppFunction::makeFromBoxedFunctor(
-                               std::make_unique<Observer>(operation, groupIndex,
-                                                          asyncIndex)));
+               int groupIndex, int asyncIndex, size_t maxPending) {
+    lib.impl(
+        name.c_str(),
+        torch::CppFunction::makeFromBoxedFunctor(std::make_unique<Observer>(
+            operation, groupIndex, asyncIndex, maxPending)));
   }
 };
 }  // namespace

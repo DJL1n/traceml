@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -38,18 +37,14 @@ class Collective:
             if self.work is not None:
                 if not self.work.is_completed():
                     return False
-                elapsed = self.work._get_duration()
+                self.duration_ms = self.work._get_duration()
             elif self.events is not None:
                 start, end = self.events
                 if not end.query():
                     return False
-                elapsed = start.elapsed_time(end)
+                self.duration_ms = start.elapsed_time(end)
                 return_cuda_event(start)
                 return_cuda_event(end)
-            else:
-                elapsed = None
-            if elapsed is not None and math.isfinite(elapsed) and elapsed >= 0:
-                self.duration_ms = elapsed
         except Exception:
             # Missing/invalid timing isn't a measured zero.
             pass
@@ -71,7 +66,10 @@ class CollectiveStep:
 
     def resolve(self):
         # Poll all launches, even those following an unfinished Work.
-        if not all([event.try_resolve() for event in self.launches]):
+        ready = True
+        for event in self.launches:
+            ready &= event.try_resolve()
+        if not ready:
             return None
         return [
             (event.operation, event.phase, event.source, event.duration_ms)
@@ -151,12 +149,14 @@ def restore_region(previous: str | None) -> None:
         batch.phase = previous
 
 
+def _argument_indices(op) -> tuple[int, int]:
+    """Both observers use the installed schema. Older ops lack async_op."""
+    indices = {arg.name: i for i, arg in enumerate(op._schema.arguments)}
+    return indices["process_group"], indices.get("async_op", -1)
+
+
 def _observer(op, operation: str):
-    # PyTorch added async_op parameters between releases. Forward the
-    # dispatcher's actual schema and remove only our own dispatch key.
-    params = [arg.name for arg in op._schema.arguments]
-    group_index = params.index("process_group")
-    async_index = params.index("async_op") if "async_op" in params else None
+    group_index, async_index = _argument_indices(op)
     key = torch._C.DispatchKey.BackendSelect
     cuda = torch._C.DispatchKey.CUDA
 
@@ -176,11 +176,7 @@ def _observer(op, operation: str):
         event = Collective(operation, batch.phase)
         # Since torch 2.8 synchronous NCCL runs on the caller stream and
         # can return a null Work. Keep async_op and stream ordering intact.
-        if (
-            async_index is not None
-            and len(args) > async_index
-            and not args[async_index]
-        ):
+        if 0 <= async_index < len(args) and not args[async_index]:
             event.events = (get_cuda_event(), get_cuda_event())
             event.events[0].record()
         return event
@@ -227,13 +223,7 @@ def _install_native(available):
         return None
     library = native.Library()
     for name, (op, operation) in available.items():
-        params = [arg.name for arg in op._schema.arguments]
-        library.observe(
-            name,
-            operation,
-            params.index("process_group"),
-            params.index("async_op") if "async_op" in params else -1,
-        )
+        library.observe(name, operation, *_argument_indices(op), _MAX_PENDING)
     return library, native.Batch
 
 
@@ -250,15 +240,13 @@ def _install():
         ):
             return None
         available = {}
+        has_kernel = torch._C._dispatch_has_kernel_for_dispatch_key
         for name, operation in _OPERATIONS.items():
-            if not hasattr(torch.ops.c10d, name):
-                continue
-            if torch._C._dispatch_has_kernel_for_dispatch_key(
+            op = getattr(torch.ops.c10d, name, None)
+            if op is not None and not has_kernel(
                 f"c10d::{name}", "BackendSelect"
             ):
-                continue
-            op = getattr(torch.ops.c10d, name).default
-            available[name] = op, operation
+                available[name] = op.default, operation
 
         try:
             installed = _install_native(available)
