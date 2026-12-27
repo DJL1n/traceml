@@ -77,9 +77,16 @@ no Work, a CUDA event pair covers the call. No collective is replayed.
 
 Completion publishes these references with the ordinary timing batch.
 An abort or step-ID mismatch discards the communication measurements.
-The sampler polls them independently of the timing FIFO and releases completed
-Work even when another launch is unresolved. It requests an early drain at
-16 pending launches and bounds outstanding timings at 256 per process.
+The sampler unboxes asynchronous Work on its first poll and releases completed
+Work independently of the timing FIFO and other launches. Only the synchronous
+fallback needs to inspect the handle on the launch thread to record the end
+event on the original stream.
+
+The producer requests an early drain after at least 16 new launches since its
+last request, or on overflow. An unfinished launch cannot trigger repeated
+wakeups by itself. A completed Work can retain its output until the next drain.
+The cap of 256 outstanding timings per process limits the number of references.
+Retained bytes depend on the output tensors.
 Overflow makes the step total unavailable and contributes to `untimed_count`.
 The rank publishes one complete communication row per observed step, even
 if its ordinary timing row has already flushed. Both rows use the same source
@@ -93,25 +100,24 @@ A two-rank NCCL check used two RTX 3090 GPUs, PyTorch 2.6.0+cu124 and
 four 1024-wide Linear/GELU blocks with 1024 FP32 inputs per rank and SGD.
 DDP used 5 MiB buckets. FSDP wrapped each block and the root separately.
 Both arms ran TraceML with SQLite and the same two JSONL streams. Only
-`TRACEML_COLLECTIVE_TIMING` differed. Each fresh process warmed up for 30
-steps, then timed 200 steps with GPU synchronization at the measurement
-boundaries. The slower rank's elapsed time divided by 200 gives one run's
-wall time per step.
+`TRACEML_COLLECTIVE_TIMING` differed. Each fresh process warmed up for 50
+steps, then synchronized at the boundaries of the measurement interval.
+Each run reports the slower rank's elapsed time divided by the number of
+measured steps.
 
-| Workload | Off, ms/step | On, ms/step | Change in means | Observed calls per rank and step |
-|---|---|---|---|---|
-| DDP | 6.424, 6.531, 5.632 | 6.001, 6.101, 7.064 | +3.1% | 2 all-reduces |
-| FSDP | 24.739, 24.788, 24.583 | 24.515, 24.246, 23.138 | −3.0% | 8 all-gathers, 4 reduce-scatters |
+Across six DDP pairs of 1,000 measured steps on a shared host, the mean
+was 4.678 ms off and 5.254 ms on (+12.3%). Pairwise differences ranged
+from +7.2% to +21.1%. The CPU backward region accounted for 0.327 ms
+of the 0.576 ms average increase. These are elapsed times, so they include
+waiting and contention. Peak PyTorch allocation was 100 MiB in both arms.
+Each enabled run produced all 2,100 rank-step rows including warmup, with
+two backward all-reduces per rank per measured step.
 
-The second pair ran in reverse order. DDP pairwise differences ranged from
-−6.6% to +25.4%. These short runs on a shared host cannot establish a
-speedup or a general overhead bound. Peak PyTorch allocation stayed at
-100 MiB for DDP and rose from 80 to 88–92 MiB for FSDP. Each enabled run
-produced all 460 rank-step rows including warmup with no missing durations.
+One FSDP pair over 400 measured steps took 22.811 ms
+off and 23.436 ms on (+2.7%). Peak PyTorch allocation rose from 80 to 90 MiB.
+Each rank recorded eight all-gathers and four reduce-scatters per step.
+The enabled run produced all 900 rank-step rows including warmup.
 
-A longer check ran the enabled arm first with 50 warmup steps. DDP took
-4.727 ms off and 5.336 ms on over 1,000 steps (+12.9%). FSDP took 22.868 ms
-off and 24.085 ms on over 400 steps (+5.3%). Both ranks recorded every step.
 These differences include sampling, transport and export for the additional
 records. Measure the effect on the intended workload before enabling it for
 long runs.

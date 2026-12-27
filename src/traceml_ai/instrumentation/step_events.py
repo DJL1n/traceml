@@ -161,7 +161,7 @@ class StepCapture:
                     communication=communication,
                 )
             )
-            if communication and communication.needs_drain():
+            if communication and communication.request_drain_on_publish():
                 request_step_queue_drain()
         return True
 

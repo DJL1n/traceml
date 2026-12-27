@@ -27,6 +27,7 @@ from traceml_ai.utils.timing import timed_region
 def isolated_capture(monkeypatch):
     monkeypatch.delenv("TRACEML_DISABLED", raising=False)
     monkeypatch.setenv("TRACEML_COLLECTIVE_TIMING", "1")
+    monkeypatch.setattr(collectives, "_since_drain_request", 0)
     monkeypatch.setattr(
         state, "_DEFAULT_TRACE_SESSION_STATE", state.TraceSessionState()
     )
@@ -280,4 +281,60 @@ def test_wake_sampler_in_batches_and_release_completed_outputs(
     assert len(collectives._pending) == 1
     slow.is_completed.return_value = True
     sampler.sample()
+    assert not collectives._pending
+
+
+def test_slow_work_does_not_wake_sampler_every_step(launch, monkeypatch):
+    wake = Mock()
+    monkeypatch.setattr(state, "_STEP_QUEUE_DRAIN_WAKE", wake)
+    sampler = StepTimeSampler()
+    slow = _work(1.0)
+    slow.is_completed.return_value = False
+    for i in range(16):
+        with _region():
+            launch(slow)
+            launch(slow)
+        _complete()
+        assert wake.call_count == (i + 1) // 8
+        if (i + 1) % 8 == 0:
+            sampler.sample()
+    assert slow.is_completed.call_count == 16 + 32
+    slow.is_completed.return_value = True
+    sampler.sample()
+    assert not sampler.has_pending_recording_data()
+    assert not collectives._pending
+
+
+def test_async_work_unboxed_once_by_sampler(launch, monkeypatch):
+    slow = _work(0.75)
+    slow.is_completed.side_effect = [False, True]
+    unbox = Mock(return_value=slow)
+    monkeypatch.setattr(collectives.dist.Work, "unbox", unbox)
+    handle = object()
+    with _region():
+        launch(handle)
+    _complete()
+    unbox.assert_not_called()
+    sampler = StepTimeSampler()
+    sampler.sample()
+    assert sampler.has_pending_recording_data()
+    sampler.sample()
+    unbox.assert_called_once_with(handle)
+    (row,) = sampler.db.all_tables()["StepCommunicationTable"]
+    assert row["communication_work_ms"] == 0.75
+    assert not collectives._pending
+
+
+def test_async_unbox_error_is_counted_as_untimed(launch, monkeypatch):
+    monkeypatch.setattr(
+        collectives.dist.Work, "unbox", Mock(side_effect=RuntimeError)
+    )
+    with _region():
+        launch(object())
+    _complete()
+    sampler = StepTimeSampler()
+    sampler.sample()
+    (row,) = sampler.db.all_tables()["StepCommunicationTable"]
+    assert row["collective_count"] == row["untimed_count"] == 1
+    assert row["communication_work_ms"] is None
     assert not collectives._pending

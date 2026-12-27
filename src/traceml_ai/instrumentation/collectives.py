@@ -24,6 +24,7 @@ class Collective:
     operation: str
     phase: str
     work: dist.Work | None = None
+    boxed_work: object | None = None
     events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
     duration_ms: float | None = None
     source: str = "nccl"
@@ -31,6 +32,9 @@ class Collective:
     def try_resolve(self) -> bool:
         """Query without waiting, releasing outputs as soon as possible."""
         try:
+            if self.boxed_work is not None:
+                self.work = dist.Work.unbox(self.boxed_work)
+                self.boxed_work = None
             if self.work is not None:
                 if not self.work.is_completed():
                     return False
@@ -43,13 +47,13 @@ class Collective:
                 return_cuda_event(start)
                 return_cuda_event(end)
             else:
-                return True
-            if math.isfinite(elapsed) and elapsed >= 0:
+                elapsed = None
+            if elapsed is not None and math.isfinite(elapsed) and elapsed >= 0:
                 self.duration_ms = elapsed
         except Exception:
             # Missing/invalid timing isn't a measured zero.
             pass
-        self.work = self.events = None
+        self.boxed_work = self.work = self.events = None
         _pending.discard(self)
         return True
 
@@ -61,12 +65,18 @@ class CollectiveStep:
     dropped: int = 0
     phase: str | None = None
 
-    def needs_drain(self) -> bool:
-        # Amortize sampler wakeups on small steps without holding a full
-        # sampler interval of output tensors on communication-heavy runs.
-        return len(_pending) >= 16
+    def request_drain_on_publish(self) -> bool:
+        # Old, unfinished Work should not trigger another wake on every
+        # step. Request a drain for each new batch or on overflow.
+        global _since_drain_request
+        _since_drain_request += len(self.launches)
+        if _since_drain_request < 16 and not self.dropped:
+            return False
+        _since_drain_request = 0
+        return True
 
 
+_since_drain_request = 0
 # Work can retain output tensors. Bound references across the producer,
 # queue and sampler, including if the runtime isn't running.
 _MAX_PENDING = 256
@@ -141,13 +151,16 @@ def _observer(op, operation: str):
     key = torch._C.DispatchKey.BackendSelect
     cuda = torch._C.DispatchKey.CUDA
 
+    redispatch = op.redispatch
+    unbox_group = dist.ProcessGroup.unbox
+
     def prepare(batch, args):
         if torch.cuda.is_current_stream_capturing():
             return None
         if len(_pending) >= _MAX_PENDING:
             batch.dropped += 1
             return None
-        group = dist.ProcessGroup.unbox(args[group_index])
+        group = unbox_group(args[group_index])
         if group not in _timed_groups:
             group._enable_collectives_timing()
             _timed_groups.add(group)
@@ -174,14 +187,19 @@ def _observer(op, operation: str):
                 pass
 
         # Never swallow a user error or retry a collective.
-        result = op.redispatch(keys.remove(key), *args, **kwargs)
+        result = redispatch(keys.remove(key), *args, **kwargs)
         if event is not None:
             try:
                 boxed = result[-1] if isinstance(result, tuple) else result
-                event.work = dist.Work.unbox(boxed)
-                if event.work is None and event.events is not None:
-                    event.events[1].record()
-                    event.source = "current_stream"
+                # Only the synchronous fallback needs to inspect Work on
+                # the launch thread to record its end on the caller stream.
+                if event.events is None:
+                    event.boxed_work = boxed
+                else:
+                    event.work = dist.Work.unbox(boxed)
+                    if event.work is None:
+                        event.events[1].record()
+                        event.source = "current_stream"
                 _pending.add(event)
                 batch.launches.append(event)
             except Exception:
